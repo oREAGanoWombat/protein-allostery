@@ -4,11 +4,12 @@ from datetime import datetime
 from pathlib import Path
 import pandas as pd
 
-# Import entry points from your four project modules
+# Import entry points from your five project modules
 from exhaustive_ddg_scan import run_exhaustive_scan
 from visualize_ddg import run_ddg_visualization
 from visualize_ddg_pathogenicity import run_pathogenicity_pipeline
 from ml_allosteric_chaperone import run_ml_allosteric_pipeline
+from allosigma_probe_md import run_allosigma_probe_and_md
 
 
 def find_newest_file(folder_path, pattern):
@@ -35,14 +36,19 @@ def run_master_pipeline(
     quantile=0.99,
     top_n_extremes=5,
     auto_label_top_k=0,
+    probe_site=None,
+    md_steps=12000,
+    skip_md=False,
 ):
     """
-    End-to-end orchestrator for ML-guided identification of allosteric chaperone sites:
+    End-to-end orchestrator for ML-guided identification and biophysical validation
+    of allosteric chaperone sites:
       1. Exhaustive non-cysteine ddG scan (or loads existing scan CSV)
       2. Conditional branch:
-           - If pathogenicity info is provided -> Pathogenicity PyMOL mapping + ML feature engineering
-           - Otherwise -> Raw top stabilizing/destabilizing PyMOL visualization
+         - If pathogenicity info is provided -> Pathogenicity PyMOL mapping + ML feature engineering
+         - Otherwise -> Raw top stabilizing/destabilizing PyMOL visualization
       3. SVD/PCA, Supervised ML, Markov transient relevance (t_{1/2}), and chaperone site ranking
+      4. 2D AlloSigMA small-probe perturbation map (dg_ij) + Velocity-Verlet coarse-grained MD
     """
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     pdb_file = Path(pdb_path).resolve()
@@ -54,8 +60,9 @@ def run_master_pipeline(
     dir_vis = root / "visualizations"
     dir_feat = root / "ml_features"
     dir_ml = root / "allosteric_ml"
+    dir_md = root / "allosigma_md"
 
-    for d in (dir_scans, dir_vis, dir_feat, dir_ml):
+    for d in (dir_scans, dir_vis, dir_feat, dir_ml, dir_md):
         d.mkdir(parents=True, exist_ok=True)
 
     manifest = {
@@ -76,9 +83,9 @@ def run_master_pipeline(
         active_ddg_csv = Path(ddg_csv_path).resolve()
         if not active_ddg_csv.is_file():
             raise FileNotFoundError(f"Specified ddG CSV not found: {active_ddg_csv}")
-        print(f"\n[Step 1/3] Reusing existing ddG scan: {active_ddg_csv.name}")
+        print(f"\n[Step 1/4] Reusing existing ddG scan: {active_ddg_csv.name}")
     else:
-        print("\n[Step 1/3] Running exhaustive non-cysteine point-mutation scan...")
+        print("\n[Step 1/4] Running exhaustive non-cysteine point-mutation scan...")
         run_exhaustive_scan(
             pdb_path=str(pdb_file),
             output_dir=str(dir_scans),
@@ -116,8 +123,11 @@ def run_master_pipeline(
             f"as pseudo-pathogenic sites: {effective_path_residues}"
         )
 
+    ml_top_site = None
+    ml_top_candidates = []
+
     if has_pathogenicity:
-        print("\n[Step 2/3] Pathogenicity annotations detected -> Running Pathogenicity & Feature Pipeline...")
+        print("\n[Step 2/4] Pathogenicity annotations detected -> Running Pathogenicity & Feature Pipeline...")
         step2_res = run_pathogenicity_pipeline(
             pdb_path=str(pdb_file),
             ddg_csv_path=str(active_ddg_csv),
@@ -139,7 +149,7 @@ def run_master_pipeline(
         # ----------------------------------------------------------------------
         # STEP 3: SVD/PCA, Supervised ML & Allosteric Chaperone Site Ranking
         # ----------------------------------------------------------------------
-        print("\n[Step 3/3] Running SVD/PCA, Supervised ML, and Markov Transient Chaperone Analysis...")
+        print("\n[Step 3/4] Running SVD/PCA, Supervised ML, and Markov Transient Chaperone Analysis...")
         step3_res = run_ml_allosteric_pipeline(
             pdb_path=str(pdb_file),
             ml_features_csv=str(ml_features_csv),
@@ -155,8 +165,14 @@ def run_master_pipeline(
             for src, info in step3_res["per_source"].items()
         }
 
+        rankings_df = step3_res.get("chaperone_rankings_df")
+        if rankings_df is not None and not rankings_df.empty:
+            ml_top_site = int(rankings_df.iloc[0]["res_seq"])
+            ml_top_candidates = rankings_df.head(5)["res_seq"].astype(int).tolist()
+            manifest["outputs"]["chaperone_rankings_csv"] = str(step3_res.get("chaperone_rankings_csv", ""))
+
     else:
-        print("\n[Step 2/3] No pathogenicity annotations provided -> Running Raw ddG Extreme Visualization...")
+        print("\n[Step 2/4] No pathogenicity annotations provided -> Running Raw ddG Extreme Visualization...")
         step2_res = run_ddg_visualization(
             pdb_path=str(pdb_file),
             ddg_csv_path=str(active_ddg_csv),
@@ -172,10 +188,56 @@ def run_master_pipeline(
         manifest["outputs"]["ddg_pymol_script"] = str(step2_res["paths"]["script_pml"])
 
         print(
-            "\n[Step 3/3] Skipped supervised ML classification because no pathogenicity labels were provided.\n"
+            "\n[Step 3/4] Skipped supervised ML classification because no pathogenicity labels were provided.\n"
             "           To run Step 3, pass --pathogenicity-file, --pathogenic-mutations, "
             "--pathogenic-residues, or --auto-label-top-k 5."
         )
+
+    # --------------------------------------------------------------------------
+    # STEP 4: 2D AlloSigMA Small-Probe Map & Velocity-Verlet Coarse-Grained MD
+    # --------------------------------------------------------------------------
+    if skip_md:
+        print("\n[Step 4/4] Skipped AlloSigMA probing map & Velocity-Verlet MD (--skip-md enabled).")
+    else:
+        # Resolve probe site: explicit CLI override > #1 ML-ranked site > first chaperone site > 196
+        if probe_site is not None:
+            active_probe_site = int(probe_site)
+            probe_origin = "CLI --probe-site override"
+        elif ml_top_site is not None:
+            active_probe_site = ml_top_site
+            probe_origin = "Top ML-ranked chaperone site (Step 3)"
+        elif chaperone_sites and len(chaperone_sites) > 0:
+            active_probe_site = int(chaperone_sites[0])
+            probe_origin = "First reference chaperone site"
+        else:
+            active_probe_site = 196
+            probe_origin = "Default alpha2-alpha3 loop center"
+
+        # Include thesis benchmark sites, reference chaperone sites, and top ML candidates in Table 4
+        thesis_probes = {127, 129, 149, 166, 167, 172, 180, 195, 197}
+        combined_probes = sorted(
+            thesis_probes.union(set(chaperone_sites or [])).union(set(ml_top_candidates)).union({active_probe_site})
+        )
+
+        print(
+            f"\n[Step 4/4] Running 2D AlloSigMA Probing Map & Velocity-Verlet MD "
+            f"(Probe @ Res {active_probe_site} [{probe_origin}], {md_steps} steps)..."
+        )
+        step4_res = run_allosigma_probe_and_md(
+            pdb_path=str(pdb_file),
+            output_dir=str(dir_md),
+            filename=f"{prefix_name}_probe_md",
+            chain_id=chain_id,
+            mutation_sites=list(source_sites),
+            chaperone_probe_site=active_probe_site,
+            candidate_probes=tuple(combined_probes),
+            md_steps=md_steps,
+        )
+        manifest["outputs"]["allosigma_and_md"] = {
+            "active_probe_site": active_probe_site,
+            "probe_origin": probe_origin,
+            **{k: str(v) for k, v in step4_res.items()},
+        }
 
     # Save master execution manifest
     manifest_path = root / f"{prefix_name}_master_run_{run_timestamp}.json"
@@ -190,7 +252,7 @@ def run_master_pipeline(
 
 def parse_cli_args():
     parser = argparse.ArgumentParser(
-        description="Master Orchestrator for ML-Guided Identification of Allosteric Chaperone Sites."
+        description="Master Orchestrator for ML-Guided Identification & MD Validation of Allosteric Chaperone Sites."
     )
     # Core I/O Arguments
     parser.add_argument(
@@ -257,7 +319,7 @@ def parse_cli_args():
         type=int,
         nargs="+",
         default=[189, 203],
-        help="Source mutation residue numbers for Markov transient analysis (default: 189 203)",
+        help="Source mutation residue numbers for Markov transient analysis & MD destabilization (default: 189 203)",
     )
     parser.add_argument(
         "-q", "--quantile",
@@ -277,6 +339,25 @@ def parse_cli_args():
         type=int,
         default=5,
         help="Number of top stabilizing/destabilizing sites to show when pathogenicity is omitted (default: 5)",
+    )
+
+    # AlloSigMA Small-Probe & Velocity-Verlet MD Arguments (Step 4)
+    parser.add_argument(
+        "-b", "--probe-site",
+        type=int,
+        default=None,
+        help="Center residue for 3-residue chaperone probe in MD (default: auto-selects #1 ML-ranked site)",
+    )
+    parser.add_argument(
+        "--md-steps",
+        type=int,
+        default=12000,
+        help="Number of Velocity-Verlet MD steps per trajectory (default: 12000)",
+    )
+    parser.add_argument(
+        "--skip-md",
+        action="store_true",
+        help="Skip Step 4 (2D AlloSigMA probing map & Velocity-Verlet MD simulation)",
     )
     return parser.parse_args()
 
@@ -298,4 +379,7 @@ if __name__ == "__main__":
         quantile=args.quantile,
         top_n_extremes=args.top_n_extremes,
         auto_label_top_k=args.auto_label_top_k,
+        probe_site=args.probe_site,
+        md_steps=args.md_steps,
+        skip_md=args.skip_md,
     )
