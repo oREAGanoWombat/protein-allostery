@@ -483,4 +483,95 @@ def run_pathogenicity_pipeline(
         chain_id=chain_id,
         ml_df=ml_df,
         pathogenic_residues=all_path_residues,
-        protective
+        protective_residues=protective_residues,
+        chaperone_sites=chaperone_sites,
+        paths=paths,
+    )
+
+    with open(paths["script_pml"], "w") as f:
+        f.write("\n".join(pml_commands) + "\n")
+
+    print(f"Engineered {ml_df.shape[1]} ML features across {len(ml_df)} mutations.")
+    print(f"Labeled {len(pathogenic_subset)} pathogenic entries across {len(all_path_residues)} residue sites: {all_path_residues}")
+    print(f"  ML Feature Matrix CSV : {paths['ml_features_csv'].resolve()}")
+    print(f"  Pathogenic Subset CSV : {paths['pathogenic_csv'].resolve()}")
+
+    try:
+        import pymol2
+        with pymol2.PyMOL() as pm:
+            for cmd_line in pml_commands:
+                pm.cmd.do(cmd_line)
+        print("PyMOL pathogenicity 3D renders generated successfully:")
+        print(f"  Pathogenic Sites PNG  : {paths['pathogenic_png'].resolve()}")
+        print(f"  Stability Heatmap PNG : {paths['landscape_png'].resolve()}")
+        print(f"  PyMOL Session (.pse)  : {paths['session_pse'].resolve()}")
+    except ImportError:
+        print("Warning: 'pymol2' not found in this Python environment.")
+        print(f"Saved PyMOL command script to: {paths['script_pml'].resolve()}")
+        print(f"Run manually via: pymol -cq {paths['script_pml'].resolve()}")
+
+    return {
+        "paths": paths,
+        "ml_features_df": ml_df,
+        "pathogenic_df": pathogenic_subset,
+        "pathogenic_residues": all_path_residues,
+    }
+
+
+def parse_cli_args():
+    parser = argparse.ArgumentParser(
+        description="Merge pathogenicity labels, engineer structural/energetic ML features, and visualize pathogenic sites in PyMOL."
+    )
+    parser.add_argument("-i", "--pdb", required=True, help="Path to input .pdb file")
+    parser.add_argument("-d", "--ddg-csv", required=True, help="Path to exhaustive ddG scan .csv file")
+    parser.add_argument("-o", "--output-dir", required=True, help="Path to output folder")
+    parser.add_argument("-n", "--filename", required=True, help="Base filename for outputs")
+    parser.add_argument("-c", "--chain", default="A", help="Protein chain ID (default: A)")
+    parser.add_argument(
+        "--pathogenic-mutations",
+        nargs="*",
+        default=[],
+        help="List of known pathogenic mutations (e.g., V189I V203I D178N E200K V210I)",
+    )
+    parser.add_argument(
+        "--pathogenic-residues",
+        type=int,
+        nargs="*",
+        default=[],
+        help="List of residue numbers known to harbor pathogenic mutations (e.g., 189 203 178)",
+    )
+    parser.add_argument(
+        "--protective-mutations",
+        nargs="*",
+        default=["G127V", "E219K"],
+        help="Optional protective/disease-resistant variants to highlight in orange (default: G127V E219K)",
+    )
+    parser.add_argument(
+        "--pathogenicity-file",
+        default=None,
+        help="Optional CSV or Excel file containing pathogenic mutations/residues (e.g., HGMD export)",
+    )
+    parser.add_argument(
+        "--chaperone-sites",
+        type=int,
+        nargs="*",
+        default=[149, 166, 167, 195, 197],
+        help="Candidate pharmacological chaperone sites to overlay in cyan (default: 149 166 167 195 197)",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_cli_args()
+    run_pathogenicity_pipeline(
+        pdb_path=args.pdb,
+        ddg_csv_path=args.ddg_csv,
+        output_dir=args.output_dir,
+        filename=args.filename,
+        chain_id=args.chain,
+        pathogenic_mutations=args.pathogenic_mutations,
+        pathogenic_residues=args.pathogenic_residues,
+        protective_mutations=args.protective_mutations,
+        pathogenicity_file=args.pathogenicity_file,
+        chaperone_sites=args.chaperone_sites,
+    )
