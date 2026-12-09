@@ -9,7 +9,7 @@ from exhaustive_ddg_scan import run_exhaustive_scan
 from visualize_ddg import run_ddg_visualization
 from visualize_ddg_pathogenicity import run_pathogenicity_pipeline
 from ml_allosteric_chaperone import run_ml_allosteric_pipeline
-from allosigma_probe_md import run_allosigma_probe_and_md
+from small_probe_md import run_allosigma_probe_and_md
 
 
 def find_newest_file(folder_path, pattern):
