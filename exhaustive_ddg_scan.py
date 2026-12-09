@@ -1,3 +1,6 @@
+import argparse
+from datetime import datetime
+from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
@@ -14,7 +17,7 @@ AA_3TO1 = {
 VALID_AAS = sorted(AA_3TO1.keys())
 
 # Physicochemical parameters per residue:
-# (Sidechain van der Waals volume [Å^3], Wimley-White/Kyte-Doolittle hydrophobicity, formal charge at pH 7, effective sidechain radius [Å])
+# (Sidechain van der Waals volume [Å^3], hydrophobicity, formal charge at pH 7, effective sidechain radius [Å])
 AA_PROPS = {
     'ALA': (88.6,   1.8,  0.0, 2.52),
     'ARG': (173.4, -4.5,  1.0, 3.68),
@@ -60,7 +63,6 @@ def parse_pdb(pdb_path, chain_id='A'):
                 chain = line[21].strip()
                 if chain_id and chain != chain_id:
                     continue
-                # Skip alternative conformations other than 'A' or blank
                 alt_loc = line[16].strip()
                 if alt_loc not in ('', 'A'):
                     continue
@@ -72,7 +74,6 @@ def parse_pdb(pdb_path, chain_id='A'):
                 z = float(line[46:54])
                 atoms.append((res_seq, res_name, atom_name, np.array([x, y, z])))
 
-    # Group coordinates by residue
     residues = {}
     for res_seq, res_name, atom_name, coord in atoms:
         if res_seq not in residues:
@@ -82,7 +83,6 @@ def parse_pdb(pdb_path, chain_id='A'):
         elif not atom_name.startswith('H'):
             residues[res_seq]['sidechain'].append(coord)
 
-    # Build structured arrays for fast vectorized distance calculations
     parsed_residues = []
     for res_seq in sorted(residues.keys()):
         data = residues[res_seq]
@@ -91,7 +91,6 @@ def parse_pdb(pdb_path, chain_id='A'):
             continue
 
         ca_coord = bb['CA']
-        # Estimate ideal C-beta vector from N, CA, C backbone frame
         if 'N' in bb and 'C' in bb:
             v_n = bb['N'] - ca_coord
             v_c = bb['C'] - ca_coord
@@ -128,46 +127,36 @@ def evaluate_mutation_ddg(target_idx, mut_res_name, residues, ca_dist_matrix):
     vol_wt, hydro_wt, q_wt, rad_wt = AA_PROPS[wt_name]
     vol_mut, hydro_mut, q_mut, rad_mut = AA_PROPS[mut_res_name]
 
-    # Identify neighboring residues within 10.0 Å of target C-alpha
     dists = ca_dist_matrix[target_idx]
     neighbor_indices = np.where((dists > 0.1) & (dists <= 10.0))[0]
 
-    # 1. Burial / Solvent Accessibility Proxy (number of neighbors within 8 Å)
+    # 1. Burial / Solvent Accessibility Proxy
     burial_count = np.sum((dists > 0.1) & (dists <= 8.0))
     burial_fraction = np.clip(burial_count / 14.0, 0.0, 1.0)
 
-    # 2. Solvation / Hydrophobic Transfer Free Energy (dG_solv)
-    # Burying hydrophobic residues stabilizes (-ddG); burying polar/charged residues destabilizes (+ddG)
+    # 2. Solvation / Hydrophobic Transfer Free Energy
     ddg_solv = -0.35 * burial_fraction * (hydro_mut - hydro_wt)
 
-    # 3. Electrostatic Interaction Energy (dE_elec)
+    # 3. Electrostatic & Steric Interaction Energy
     neighbor_coords = np.array([residues[j]['sc_centroid'] for j in neighbor_indices])
     neighbor_charges = np.array([AA_PROPS[residues[j]['res_name']][2] for j in neighbor_indices])
     neighbor_radii = np.array([AA_PROPS[residues[j]['res_name']][3] for j in neighbor_indices])
 
-    # Effective dielectric scales from 4 (buried core) to 40 (solvent-exposed surface)
     eps_eff = 4.0 + 36.0 * (1.0 - burial_fraction)
 
     def local_energy(sc_pos, charge, radius):
         r_ij = np.linalg.norm(neighbor_coords - sc_pos, axis=1)
-        r_ij = np.maximum(r_ij, 1.5)  # Prevent division by zero
+        r_ij = np.maximum(r_ij, 1.5)
         sigma_ij = radius + neighbor_radii
 
-        # Softened Lennard-Jones repulsive clash term (Eris-style repulsive dampening)
         ratio = sigma_ij / r_ij
         e_vdw = np.sum(0.25 * (ratio**12 - 2.0 * ratio**6))
-
-        # Screened Coulombic term (332.06 converts e^2/Å to kcal/mol)
         e_elec = np.sum(332.06 * (charge * neighbor_charges) / (eps_eff * r_ij))
         return e_vdw, e_elec
 
-    # Wild-type baseline local energy
     e_vdw_wt, e_elec_wt = local_energy(wt_res['sc_centroid'], q_wt, rad_wt)
-
-    # Initial mutant sidechain placement along C-beta vector scaled by sidechain radius
     init_mut_pos = wt_res['ca'] + rad_mut * wt_res['cb_dir']
 
-    # Relax mutant sidechain position via BFGS with a harmonic tether to ideal C-beta geometry
     def objective(pos):
         e_v, e_e = local_energy(pos, q_mut, rad_mut)
         tether = 2.0 * np.sum((pos - init_mut_pos)**2)
@@ -179,14 +168,13 @@ def evaluate_mutation_ddg(target_idx, mut_res_name, residues, ca_dist_matrix):
     ddg_vdw = e_vdw_mut - e_vdw_wt
     ddg_elec = e_elec_mut - e_elec_wt
 
-    # 4. Backbone Entropy / Rigidity Penalty (Proline/Glycine adjustments)
+    # 4. Backbone Entropy / Rigidity Penalty
     ddg_bb = 0.0
     if mut_res_name == 'PRO' and wt_name != 'PRO':
-        ddg_bb += 1.5  # Backbone phi-angle restriction penalty
+        ddg_bb += 1.5
     elif mut_res_name == 'GLY' and wt_name != 'GLY':
-        ddg_bb += 0.8  # Unfolded state conformational entropy gain destabilizes native fold
+        ddg_bb += 0.8
 
-    # Total estimated ddG (positive = destabilizing, negative = stabilizing)
     ddg_total = ddg_vdw + ddg_solv + ddg_elec + ddg_bb
 
     return {
@@ -202,11 +190,36 @@ def evaluate_mutation_ddg(target_idx, mut_res_name, residues, ca_dist_matrix):
     }
 
 
-def run_exhaustive_scan(pdb_path, chain_id='A', output_csv='prp_exhaustive_mutations.csv'):
+def build_timestamped_output_path(output_dir, filename):
     """
-    Runs an exhaustive single-point mutation scan across all non-cysteine residues in a PDB file.
+    Ensures the output directory exists and constructs a full file path
+    with a unique YYYYMMDD_HHMMSS timestamp appended before the .csv extension.
     """
-    residues = parse_pdb(pdb_path, chain_id=chain_id)
+    out_dir_path = Path(output_dir)
+    out_dir_path.mkdir(parents=True, exist_ok=True)
+
+    base_name = Path(filename).stem
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamped_name = f"{base_name}_{timestamp}.csv"
+
+    return out_dir_path / timestamped_name
+
+
+def run_exhaustive_scan(pdb_path, output_dir, filename, chain_id='A'):
+    """
+    Runs an exhaustive single-point mutation scan across all non-cysteine residues in a PDB file
+    and exports results to a timestamped CSV file.
+    """
+    pdb_file = Path(pdb_path)
+    if not pdb_file.is_file():
+        raise FileNotFoundError(f"PDB file not found: {pdb_file}")
+
+    output_path = build_timestamped_output_path(output_dir, filename)
+
+    residues = parse_pdb(pdb_file, chain_id=chain_id)
+    if not residues:
+        raise ValueError(f"No valid residues parsed from {pdb_file} (Chain {chain_id}).")
+
     ca_coords = np.array([r['ca'] for r in residues])
     ca_dist_matrix = cdist(ca_coords, ca_coords)
 
@@ -217,7 +230,6 @@ def run_exhaustive_scan(pdb_path, chain_id='A', output_csv='prp_exhaustive_mutat
         wt_name = res['res_name']
         res_seq = res['res_seq']
 
-        # Exclude native Cysteine positions (e.g., C179 and C214 in 1QM2)
         if wt_name == 'CYS':
             skipped_cys.append(f"C{res_seq}")
             continue
@@ -227,7 +239,6 @@ def run_exhaustive_scan(pdb_path, chain_id='A', output_csv='prp_exhaustive_mutat
 
         wt_1letter = AA_3TO1[wt_name]
 
-        # Iterate through all 18 possible non-cysteine target substitutions
         for mut_name in VALID_AAS:
             if mut_name == wt_name:
                 continue
@@ -247,16 +258,47 @@ def run_exhaustive_scan(pdb_path, chain_id='A', output_csv='prp_exhaustive_mutat
             results.append(row)
 
     df = pd.DataFrame(results)
-    df.to_csv(output_csv, index=False)
+    df.to_csv(output_path, index=False)
 
-    print(f"Scan complete for {pdb_path} (Chain {chain_id})")
+    print(f"Scan complete for: {pdb_file.resolve()} (Chain {chain_id})")
     print(f"Excluded native Cysteine positions: {skipped_cys}")
     print(f"Total non-CYS single-point mutations evaluated: {len(df)}")
-    print(f"Results saved to: {output_csv}")
+    print(f"Results saved to: {output_path.resolve()}")
     return df
 
 
+def parse_cli_args():
+    parser = argparse.ArgumentParser(
+        description="Exhaustive non-cysteine point mutation ddG scanner for PDB structures."
+    )
+    parser.add_argument(
+        "-i", "--pdb",
+        required=True,
+        help="Path to the input .pdb file (e.g., data/1QM2.pdb)"
+    )
+    parser.add_argument(
+        "-o", "--output-dir",
+        required=True,
+        help="Path to the output folder (created automatically if it does not exist)"
+    )
+    parser.add_argument(
+        "-n", "--filename",
+        required=True,
+        help="Base filename for the output CSV (e.g., 1QM2_scan or 1QM2_scan.csv)"
+    )
+    parser.add_argument(
+        "-c", "--chain",
+        default="A",
+        help="Protein chain ID to analyze (default: A)"
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    # Example usage with your 1QM2 structure:
-    df_mutations = run_exhaustive_scan("1QM2.pdb", chain_id="A", output_csv="1QM2_exhaustive_scan.csv")
-    print(df_mutations.head(10))
+    args = parse_cli_args()
+    run_exhaustive_scan(
+        pdb_path=args.pdb,
+        output_dir=args.output_dir,
+        filename=args.filename,
+        chain_id=args.chain
+    )
