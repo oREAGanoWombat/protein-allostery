@@ -544,7 +544,7 @@ def exhaustive_ddg_with_cysteine(residues, ca_dist, disulfides):
 # ==============================================================================
 
 def exhaustive_mutation_probe_tensor(residues, Wg, gnm, ss_edges, watch_idx,
-                                     stiffen=3.5, progress_every=200):
+                                     stiffen=3.5, progress_every=200, progress=None):
     """
     For every mutant m and every probe site s:
 
@@ -586,6 +586,8 @@ def exhaustive_mutation_probe_tensor(residues, Wg, gnm, ss_edges, watch_idx,
             rescue[mi, s] = total - baseline[mi]
         if progress_every and (mi + 1) % progress_every == 0:
             print(f"    mutation {mi + 1}/{M}", flush=True)
+            if progress:
+                progress((mi + 1) / M, f"mutation {mi + 1:,} of {M:,}")
 
     meta = pd.DataFrame(mut_rows)
     meta["mutant_dg_watch"] = np.round(baseline, 4)
@@ -641,7 +643,8 @@ def assign_subdomains(residues, disulfides, Wg):
 
 
 def dual_site_search(residues, Wg, gnm, mut_perts, watch_idx, stiffen=3.5,
-                     screen_subset=None, refine_top=300, progress_every=500):
+                     screen_subset=None, refine_top=300, progress_every=500,
+                     progress=None):
     """
     Score every residue pair with BOTH probes bound at once, so that the dual
     response is measured rather than assumed to be the sum of the singles.
@@ -655,7 +658,7 @@ def dual_site_search(residues, Wg, gnm, mut_perts, watch_idx, stiffen=3.5,
     probes = [probe_perturbation(s, Wg, stiffen) for s in range(n)]
     pairs = list(combinations(range(n), 2))
 
-    def score(pair_list, mut_idx):
+    def score(pair_list, mut_idx, stage=""):
         out = np.zeros((len(pair_list), len(mut_idx)))
         for pi, (a, b) in enumerate(pair_list):
             ea, da = probes[a]
@@ -666,6 +669,9 @@ def dual_site_search(residues, Wg, gnm, mut_perts, watch_idx, stiffen=3.5,
                 out[pi, k] = float(np.mean(gnm.dg(me + ea + eb, md + da + db, watch_idx))) - base
             if progress_every and (pi + 1) % progress_every == 0:
                 print(f"    pair {pi + 1}/{len(pair_list)}", flush=True)
+                if progress:
+                    progress(stage, (pi + 1) / len(pair_list),
+                             f"pair {pi + 1:,} of {len(pair_list):,}")
         return out
 
     baselines = {mi: float(np.mean(gnm.dg(e, d, watch_idx)))
@@ -674,7 +680,7 @@ def dual_site_search(residues, Wg, gnm, mut_perts, watch_idx, stiffen=3.5,
     all_idx = list(range(len(mut_perts)))
     stage1_idx = all_idx if screen_subset is None else list(screen_subset)
     print(f"  stage 1: {len(pairs)} pairs x {len(stage1_idx)} mutants")
-    s1 = score(pairs, stage1_idx).mean(1)
+    s1 = score(pairs, stage1_idx, stage="screen").mean(1)
 
     if refine_top is None or refine_top >= len(pairs):
         final_pairs, final = pairs, s1
@@ -683,7 +689,7 @@ def dual_site_search(residues, Wg, gnm, mut_perts, watch_idx, stiffen=3.5,
         order = np.argsort(s1)[:refine_top]
         final_pairs = [pairs[k] for k in order]
         print(f"  stage 2: {len(final_pairs)} pairs x {len(all_idx)} mutants")
-        mat = score(final_pairs, all_idx)
+        mat = score(final_pairs, all_idx, stage="refine")
         final = mat.mean(1)
         full_idx = all_idx
 
@@ -750,7 +756,7 @@ def supervised_rescue_model(site_df, target_col="mean_rescue_kcal", n_perm=200, 
     label-permutation null so the reported skill is interpretable.
     """
     from sklearn.ensemble import GradientBoostingRegressor
-    from sklearn.model_selection import LeaveOneGroupOut, cross_val_predict
+    from sklearn.model_selection import KFold, LeaveOneGroupOut, cross_val_predict
     from sklearn.preprocessing import StandardScaler
     from sklearn.pipeline import make_pipeline
     from sklearn.metrics import r2_score
@@ -764,8 +770,23 @@ def supervised_rescue_model(site_df, target_col="mean_rescue_kcal", n_perm=200, 
     mdl = make_pipeline(StandardScaler(),
                         GradientBoostingRegressor(random_state=seed, n_estimators=300,
                                                   max_depth=3, learning_rate=0.05))
-    logo = LeaveOneGroupOut()
-    pred = cross_val_predict(mdl, X, y, groups=groups, cv=logo)
+
+    # Leave-one-secondary-structure-element-out is the honest scheme: the model is
+    # never tested on the helix it trained on. It needs at least three elements.
+    # The SSE table is annotated for PrP, so on another protein most residues fall
+    # into one bucket; rather than crash after the expensive stages, fall back to
+    # plain K-fold and say so in the output.
+    n_groups = len(set(groups))
+    if n_groups >= 3:
+        cv, cv_kwargs = LeaveOneGroupOut(), {"groups": groups}
+        scheme = "leave-one-secondary-structure-element-out"
+    else:
+        cv, cv_kwargs = KFold(n_splits=5, shuffle=True, random_state=seed), {}
+        scheme = (f"5-fold K-fold (only {n_groups} secondary-structure group(s) present; "
+                  "the SSE table in this module is annotated for PrP - edit it for "
+                  "another protein to restore grouped CV)")
+
+    pred = cross_val_predict(mdl, X, y, cv=cv, **cv_kwargs)
     r2 = r2_score(y, pred)
     rho = float(spearmanr(y, pred).statistic)
 
@@ -773,7 +794,7 @@ def supervised_rescue_model(site_df, target_col="mean_rescue_kcal", n_perm=200, 
     null = []
     for _ in range(n_perm):
         yp = rng.permutation(y)
-        null.append(r2_score(yp, cross_val_predict(mdl, X, yp, groups=groups, cv=logo)))
+        null.append(r2_score(yp, cross_val_predict(mdl, X, yp, cv=cv, **cv_kwargs)))
     null = np.array(null)
     p_val = float((np.sum(null >= r2) + 1) / (n_perm + 1))
 
@@ -784,7 +805,7 @@ def supervised_rescue_model(site_df, target_col="mean_rescue_kcal", n_perm=200, 
 
     return {"cv_r2": float(r2), "cv_spearman": rho, "perm_null_mean": float(null.mean()),
             "perm_null_p": p_val, "n_permutations": n_perm,
-            "cv_scheme": "leave-one-secondary-structure-element-out",
+            "cv_scheme": scheme, "n_cv_groups": int(n_groups),
             "predictions": pred, "importances": imp_df}
 
 
@@ -889,7 +910,16 @@ def validate_against_table4(residues, Wg, gnm, stiffen=3.5):
     seq_to_idx = {r["res_seq"]: i for i, r in enumerate(residues)}
     probes = [p for p in TABLE4_PROBES if p in seq_to_idx]
     resp = [r for r in TABLE4_RESPONDERS if r in seq_to_idx]
-    widx = np.array([seq_to_idx[r] for r in resp])
+    if len(probes) < 3 or len(resp) < 3:
+        # TABLE4 is transcribed from the PrP study; on another structure its
+        # residue numbers mean nothing. Skip rather than compare against the
+        # wrong reference.
+        return {"note": "skipped: the AlloSigMA Table 4 benchmark is specific to "
+                        "human PrP (1QM2) and this structure does not contain its "
+                        f"residues ({len(probes)} probe / {len(resp)} responding "
+                        "residues matched)",
+                "n_values": 0}, pd.DataFrame()
+    widx = np.array([seq_to_idx[r] for r in resp], dtype=int)
 
     pred = np.zeros((len(resp), len(probes)))
     for c, p in enumerate(probes):
@@ -1043,7 +1073,17 @@ def run_exhaustive_dual_site_ml(
     n_permutations=200,
     make_figures=True,
     seed=0,
+    progress=None,
 ):
+    """`progress(fraction, stage, message, **extra)` is called as the run advances,
+    so a UI can follow it. Defaults to a no-op; the CLI is unaffected."""
+    def emit(frac, stage, message, **extra):
+        if progress:
+            try:
+                progress(float(frac), stage, message, **extra)
+            except Exception:          # a broken UI must never kill the science
+                pass
+
     t_start = datetime.now()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1058,7 +1098,17 @@ def run_exhaustive_dual_site_ml(
     disulfides = find_disulfides(residues)
     n = len(residues)
     seq_to_idx = {r["res_seq"]: i for i, r in enumerate(residues)}
-    watch_idx = np.array([seq_to_idx[w] for w in watch_sites if w in seq_to_idx])
+    watch_idx = np.array([seq_to_idx[w] for w in watch_sites if w in seq_to_idx], dtype=int)
+    if watch_idx.size == 0:
+        raise ValueError(
+            f"None of the watch residues {list(watch_sites)} are in chain {chain_id} of "
+            f"{Path(pdb_path).name}, which covers "
+            f"{residues[0]['res_seq']}-{residues[-1]['res_seq']}. The watch set defines "
+            "what 'rescue' means, so it must name real residues: pass --watch-sites "
+            "with residues from this structure (the default is the PrP alpha2-alpha3 loop).")
+    missing = [w for w in watch_sites if w not in seq_to_idx]
+    if missing:
+        print(f"  WARNING: watch residues not in this chain, ignored: {missing}")
 
     W, ca_dist = build_contact_network(residues, disulfides)
     Wg = gnm_weights(W)
@@ -1071,9 +1121,18 @@ def run_exhaustive_dual_site_ml(
     print(f"  disulfide macrocycle encloses residues {parts['ss_span'][0]}-{parts['ss_span'][1]}")
     print(f"  Fiedler partition separates the two cysteines: {parts['fiedler_bridges_disulfide']}")
     print(f"  watch set: {list(watch_sites)}")
+    _ss_label = ", ".join(f"{residues[i]['label']}-{residues[j]['label']}"
+                          for i, j, _ in disulfides) or "none"
+    emit(0.02, "setup", f"{n} residues, disulfide: {_ss_label}",
+         n_residues=n, n_mutations=n * 19,
+         disulfides=[[residues[i]["label"], residues[j]["label"], round(d, 2)]
+                     for i, j, d in disulfides],
+         ss_span=list(parts["ss_span"]),
+         fiedler_separates=parts["fiedler_bridges_disulfide"])
 
     # --- A. ddG scan with cysteine ---
     print("\n[5.1] Exhaustive N x 19 ddG scan (cysteine included)...")
+    emit(0.03, "ddg", "scanning every substitution, cysteine included")
     ddg_df = exhaustive_ddg_with_cysteine(residues, ca_dist, disulfides)
     ddg_csv = f"{prefix}_ddg_cys_inclusive.csv"
     ddg_df.to_csv(ddg_csv, index=False)
@@ -1081,8 +1140,10 @@ def run_exhaustive_dual_site_ml(
 
     # --- B. mutation x probe tensor ---
     print(f"\n[5.2] Mutation x probe tensor ({len(ddg_df)} x {n} = {len(ddg_df) * n:,} evaluations)...")
+    emit(0.10, "tensor", f"{len(ddg_df) * n:,} mutation x probe evaluations")
     mut_meta, rescue = exhaustive_mutation_probe_tensor(
-        residues, Wg, gnm, ss_edges, watch_idx, stiffen=probe_stiffen)
+        residues, Wg, gnm, ss_edges, watch_idx, stiffen=probe_stiffen,
+        progress=lambda f, m: emit(0.10 + 0.25 * f, "tensor", m))
     np.save(f"{prefix}_rescue_matrix.npy", rescue)
     mut_meta.to_csv(f"{prefix}_mutant_baselines.csv", index=False)
 
@@ -1103,6 +1164,10 @@ def run_exhaustive_dual_site_ml(
     top_distal = distal_df.head(10)["res_seq"].astype(int).tolist()
     print(f"      top sites overall: {top_single[:5]}  (these touch the watch set)")
     print(f"      top DISTAL sites : {top_distal[:5]}  (use these for allosteric claims)")
+    emit(0.35, "tensor", "site ranking ready",
+         top_sites=top_single[:5], top_distal=top_distal[:5],
+         site_rescue={int(r.res_seq): float(r.mean_rescue_kcal)
+                      for r in site_df.itertuples()})
 
     # --- C. dual-site search ---
     print("\n[5.3] Exhaustive dual-site search...")
@@ -1122,9 +1187,14 @@ def run_exhaustive_dual_site_ml(
         screen = sorted(set(focus + worst + rand + mut_meta.index[ssmask].tolist()))
         refine = refine_top
         print(f"  stage-1 screening panel: {len(screen)} representative mutants")
-    pairs_df, _ = dual_site_search(residues, Wg, gnm, mut_perts, watch_idx,
-                                   stiffen=probe_stiffen, screen_subset=screen,
-                                   refine_top=refine)
+    emit(0.36, "dual", "scoring every residue pair with both probes bound")
+    _spans = {"screen": (0.36, 0.72), "refine": (0.72, 0.84)}
+    pairs_df, _ = dual_site_search(
+        residues, Wg, gnm, mut_perts, watch_idx,
+        stiffen=probe_stiffen, screen_subset=screen, refine_top=refine,
+        progress=lambda st, f, m: emit(_spans.get(st, (0.36, 0.84))[0] + f * (
+            _spans.get(st, (0.36, 0.84))[1] - _spans.get(st, (0.36, 0.84))[0]),
+            "dual", f"{'screening' if st == 'screen' else 'refining'}: {m}"))
     pairs_df["side_a"] = [parts["covalent_side"][i] for i in pairs_df["idx_a"]]
     pairs_df["side_b"] = [parts["covalent_side"][i] for i in pairs_df["idx_b"]]
     pairs_df["cross_disulfide"] = pairs_df["side_a"] != pairs_df["side_b"]
@@ -1138,12 +1208,18 @@ def run_exhaustive_dual_site_ml(
           f"crosses disulfide: {best['cross_disulfide']})")
 
     # --- D. machine learning ---
+    emit(0.85, "dual", f"best pair {best['label_a']} + {best['label_b']}",
+         best_pair=[str(best["label_a"]), str(best["label_b"])],
+         best_rescue=float(best["dual_rescue_kcal"]))
     print("\n[5.4] Supervised rescue model and architecture clustering...")
+    emit(0.86, "ml", f"gradient boosting with {n_permutations} permutation shuffles")
     ml = supervised_rescue_model(site_df, n_perm=n_permutations, seed=seed)
     print(f"      CV R2 = {ml['cv_r2']:.3f} (Spearman {ml['cv_spearman']:.3f}), "
           f"permutation null {ml['perm_null_mean']:.3f}, p = {ml['perm_null_p']:.4f}")
     ml["importances"].to_csv(f"{prefix}_feature_importance.csv", index=False)
 
+    emit(0.93, "ml", f"CV R2 = {ml['cv_r2']:.3f}, clustering the dual-site landscape",
+         cv_r2=ml["cv_r2"], perm_p=ml["perm_null_p"])
     arch_df, arch_members = propose_architectures(
         pairs_df, residues, Wg, gnm, mut_perts, watch_idx, parts, ca_dist,
         n_arch=n_architectures, stiffen=probe_stiffen, seed=seed)
@@ -1152,12 +1228,16 @@ def run_exhaustive_dual_site_ml(
     arch_members.to_csv(f"{prefix}_architecture_members.csv", index=False)
 
     # --- E. validation ---
+    emit(0.96, "validate", "checking against AlloSigMA Table 4 and the Eris values")
     print("\n[5.5] Validation against published results...")
     t4, t4_detail = validate_against_table4(residues, Wg, gnm, stiffen=probe_stiffen)
     t4_detail.to_csv(f"{prefix}_table4_comparison.csv", index=False)
-    print(f"      vs AlloSigMA Table 4: Spearman rho = {t4['spearman_rho']:.3f} "
-          f"(p = {t4['spearman_p']:.2e}, n = {t4['n_values']}), "
-          f"sign agreement {100 * t4['sign_agreement']:.0f}%")
+    if "spearman_rho" in t4:
+        print(f"      vs AlloSigMA Table 4: Spearman rho = {t4['spearman_rho']:.3f} "
+              f"(p = {t4['spearman_p']:.2e}, n = {t4['n_values']}), "
+              f"sign agreement {100 * t4['sign_agreement']:.0f}%")
+    else:
+        print(f"      vs AlloSigMA Table 4: {t4['note']}")
     eris_chk = validate_against_eris(ddg_df)
     print(f"      vs real Eris values (Supp. Table 2): Spearman "
           f"{eris_chk.get('spearman_vs_eris_average', float('nan'))} against the trial average "
@@ -1205,6 +1285,8 @@ def run_exhaustive_dual_site_ml(
     }
     with open(f"{prefix}_summary.json", "w") as fh:
         json.dump(summary, fh, indent=2, default=str)
+    emit(1.0, "done", f"finished in {summary['runtime_seconds']} s",
+         summary_path=f"{prefix}_summary.json")
 
     print("\n" + "=" * 72)
     print("THREE ML-PROPOSED ALLOSTERIC BINDING ARCHITECTURES")
@@ -1308,28 +1390,61 @@ def make_summary_figures(prefix, residues, site_df, pairs_df, arch_df, arch_memb
     fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.5))
 
     ax = axes[0]
-    ax.scatter(t4_detail["allosigma_dg_published"], t4_detail["enm_dg_this_work"],
-               s=16, color=FOCAL, alpha=0.75, linewidths=0)
-    lim = [min(t4_detail["allosigma_dg_published"].min(), t4_detail["enm_dg_this_work"].min()) - 0.3,
-           max(t4_detail["allosigma_dg_published"].max(), t4_detail["enm_dg_this_work"].max()) + 0.3]
-    ax.plot(lim, lim, color=GREY, lw=0.8, ls="--")
-    ax.axhline(0, color="k", lw=0.5); ax.axvline(0, color="k", lw=0.5)
-    rho = spearmanr(t4_detail["allosigma_dg_published"], t4_detail["enm_dg_this_work"]).statistic
-    ax.set_xlabel("AlloSigMA $\\Delta g$, published (kcal/mol)")
-    ax.set_ylabel("This model (kcal/mol)")
-    ax.set_title(f"a   Reproduces Table 4\nSpearman $\\rho$ = {rho:.2f}", loc="left", fontweight="bold")
+    if t4_detail.empty or "allosigma_dg_published" not in t4_detail.columns:
+        # the AlloSigMA benchmark is PrP-specific and was skipped for this structure
+        ax.text(0.5, 0.5, "AlloSigMA Table 4\nbenchmark not applicable\nto this structure",
+                ha="center", va="center", transform=ax.transAxes, color=GREY, fontsize=8)
+        ax.set_xticks([]); ax.set_yticks([])
+        for s in ax.spines.values():
+            s.set_visible(False)
+        ax.set_title("a   External benchmark", loc="left", fontweight="bold")
+        _skip_t4 = True
+    else:
+        _skip_t4 = False
+    if not _skip_t4:
+        ax.scatter(t4_detail["allosigma_dg_published"], t4_detail["enm_dg_this_work"],
+                   s=16, color=FOCAL, alpha=0.75, linewidths=0)
+        lim = [min(t4_detail["allosigma_dg_published"].min(), t4_detail["enm_dg_this_work"].min()) - 0.3,
+               max(t4_detail["allosigma_dg_published"].max(), t4_detail["enm_dg_this_work"].max()) + 0.3]
+        ax.plot(lim, lim, color=GREY, lw=0.8, ls="--")
+        ax.axhline(0, color="k", lw=0.5); ax.axvline(0, color="k", lw=0.5)
+        rho = spearmanr(t4_detail["allosigma_dg_published"], t4_detail["enm_dg_this_work"]).statistic
+        ax.set_xlabel("AlloSigMA $\\Delta g$, published (kcal/mol)")
+        ax.set_ylabel("This model (kcal/mol)")
+        # rho = 0.34 is not "reproduces"; let the number choose the word
+        claim = ("Reproduces Table 4" if rho >= 0.7 else
+                 "Partly tracks Table 4" if rho >= 0.3 else
+                 "Does not track Table 4")
+        ax.set_title(f"a   {claim}\nSpearman $\\rho$ = {rho:.2f}", loc="left", fontweight="bold")
 
     ax = axes[1]
-    per_site = ddg_df.groupby("res_seq")["ddG_total"].max()
-    grp = [per_site[per_site.index.isin(HGMD_PATHOGENIC_RESIDUES)].to_numpy(),
-           per_site[~per_site.index.isin(HGMD_PATHOGENIC_RESIDUES)].to_numpy()]
-    for i, (v, c) in enumerate(zip(grp, [ALARM, MUTED])):
-        x = i + np.random.default_rng(1).normal(0, 0.07, len(v))
-        ax.scatter(x, v, s=9, color=c, alpha=0.6, linewidths=0)
-        ax.plot([i - 0.25, i + 0.25], [np.median(v)] * 2, color="k", lw=1.8)
-    ax.set_xticks([0, 1]); ax.set_xticklabels(["HGMD\npathogenic", "other"])
-    ax.set_ylabel("Worst-case $\\Delta\\Delta G$ (kcal/mol)")
-    ax.set_title("b   Pathogenic sites are\nmore destabilised", loc="left", fontweight="bold")
+    # Compare the SPECIFIC published variants, not the worst substitution per site,
+    # and let the data write the title: on 1QM2 this test does not pass, and a
+    # figure that asserts otherwise would be wrong.
+    path_v = ddg_df.loc[ddg_df["mutID"].isin(HGMD_PATHOGENIC_MUTATIONS), "ddG_total"].to_numpy()
+    other_v = ddg_df.loc[~ddg_df["mutID"].isin(HGMD_PATHOGENIC_MUTATIONS +
+                                               PROTECTIVE_MUTATIONS), "ddG_total"].to_numpy()
+    if len(path_v) < 5:
+        ax.text(0.5, 0.5, "No catalogued pathogenic\nvariants in this structure",
+                ha="center", va="center", transform=ax.transAxes, color=GREY, fontsize=8)
+        ax.set_xticks([]); ax.set_yticks([])
+        for s in ax.spines.values():
+            s.set_visible(False)
+        ax.set_title("b   Pathogenic enrichment", loc="left", fontweight="bold")
+    else:
+        for i, (v, c) in enumerate(zip([path_v, other_v], [ALARM, MUTED])):
+            x = i + np.random.default_rng(1).normal(0, 0.07, len(v))
+            ax.scatter(x, v, s=9, color=c, alpha=0.6, linewidths=0)
+            ax.plot([i - 0.25, i + 0.25], [np.median(v)] * 2, color="k", lw=1.8)
+        pv = float(mannwhitneyu(path_v, other_v, alternative="greater").pvalue)
+        ax.set_xticks([0, 1]); ax.set_xticklabels(["HGMD\npathogenic", "other"])
+        ax.set_ylabel("$\\Delta\\Delta G$ (kcal/mol)")
+        verdict = ("Pathogenic variants are\nmore destabilised" if pv < 0.05
+                   else "No enrichment in\npathogenic variants")
+        ax.set_title(f"b   {verdict} ($p$={pv:.2f})", loc="left", fontweight="bold")
+        lo, hi = np.percentile(np.concatenate([path_v, other_v]), [1, 99])
+        pad = 0.08 * max(hi - lo, 1e-9)
+        ax.set_ylim(lo - pad, hi + pad)   # the LJ tail runs to 1e7; clip to the bulk
 
     ax = axes[2]
     imp = ml["importances"].head(6).iloc[::-1]
