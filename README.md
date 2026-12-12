@@ -320,7 +320,13 @@ Every `.pml` opens with `pymol results/.../file.pml`.
 
 ## 7 · Headline results for 1QM2
 
-Full account with numbers in **`RESULTS_step5.md`**. In brief:
+Full account with numbers in **`RESULTS_step5.md`**. Figures are written to
+`results/` on every run and are not tracked here; `exhaustive_ml/` holds the
+rescue landscape and the three validation panels. Panel titles in both are
+written from the statistics at render time rather than typed, so a panel cannot
+claim a result the data does not support.
+
+In brief:
 
 - The exhaustive scan ran **205,504 mutation × probe evaluations exactly**, in
   about 17 seconds of solver time, verified identical to full eigendecomposition.
