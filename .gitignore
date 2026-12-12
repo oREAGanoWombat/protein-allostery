@@ -1,0 +1,28 @@
+# Pipeline output — regenerate with `python master.py`
+results/
+uploads/
+
+# Vendored browser libraries (see README_app.md to fetch them)
+static/vendor/*.js
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Demo build artefacts — regenerate with demo_build/record_events.py
+demo_build/run/
+demo_build/events.json
+demo_build/site/static/vendor/*.js
+demo_build/site/demo/
+demo_build/site/index.html
+demo_build/site/static/app.js
+demo_build/site/static/style.css

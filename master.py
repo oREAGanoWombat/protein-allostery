@@ -10,6 +10,7 @@ from visualize_ddg import run_ddg_visualization
 from visualize_ddg_pathogenicity import run_pathogenicity_pipeline
 from ml_allosteric_chaperone import run_ml_allosteric_pipeline
 from small_probe_md import run_allosigma_probe_and_md
+from exhaustive_dual_site_ml import run_exhaustive_dual_site_ml
 
 
 def find_newest_file(folder_path, pattern):
@@ -39,6 +40,11 @@ def run_master_pipeline(
     probe_site=None,
     md_steps=12000,
     skip_md=False,
+    skip_exhaustive=False,
+    watch_sites=(189, 195, 196, 197, 198, 199, 203),
+    n_architectures=3,
+    refine_top=300,
+    full_dual=False,
 ):
     """
     End-to-end orchestrator for ML-guided identification and biophysical validation
@@ -49,6 +55,9 @@ def run_master_pipeline(
          - Otherwise -> Raw top stabilizing/destabilizing PyMOL visualization
       3. SVD/PCA, Supervised ML, Markov transient relevance (t_{1/2}), and chaperone site ranking
       4. 2D AlloSigMA small-probe perturbation map (dg_ij) + Velocity-Verlet coarse-grained MD
+      5. Exhaustive N x 19 (cysteine included) mutation x all-site probe tensor,
+         dual-site search across the C179-C214 disulfide, and three ML-proposed
+         allosteric binding architectures
     """
     run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     pdb_file = Path(pdb_path).resolve()
@@ -61,8 +70,9 @@ def run_master_pipeline(
     dir_feat = root / "ml_features"
     dir_ml = root / "allosteric_ml"
     dir_md = root / "allosigma_md"
+    dir_exh = root / "exhaustive_ml"
 
-    for d in (dir_scans, dir_vis, dir_feat, dir_ml, dir_md):
+    for d in (dir_scans, dir_vis, dir_feat, dir_ml, dir_md, dir_exh):
         d.mkdir(parents=True, exist_ok=True)
 
     manifest = {
@@ -83,9 +93,9 @@ def run_master_pipeline(
         active_ddg_csv = Path(ddg_csv_path).resolve()
         if not active_ddg_csv.is_file():
             raise FileNotFoundError(f"Specified ddG CSV not found: {active_ddg_csv}")
-        print(f"\n[Step 1/4] Reusing existing ddG scan: {active_ddg_csv.name}")
+        print(f"\n[Step 1/5] Reusing existing ddG scan: {active_ddg_csv.name}")
     else:
-        print("\n[Step 1/4] Running exhaustive non-cysteine point-mutation scan...")
+        print("\n[Step 1/5] Running exhaustive non-cysteine point-mutation scan...")
         run_exhaustive_scan(
             pdb_path=str(pdb_file),
             output_dir=str(dir_scans),
@@ -127,7 +137,7 @@ def run_master_pipeline(
     ml_top_candidates = []
 
     if has_pathogenicity:
-        print("\n[Step 2/4] Pathogenicity annotations detected -> Running Pathogenicity & Feature Pipeline...")
+        print("\n[Step 2/5] Pathogenicity annotations detected -> Running Pathogenicity & Feature Pipeline...")
         step2_res = run_pathogenicity_pipeline(
             pdb_path=str(pdb_file),
             ddg_csv_path=str(active_ddg_csv),
@@ -149,7 +159,7 @@ def run_master_pipeline(
         # ----------------------------------------------------------------------
         # STEP 3: SVD/PCA, Supervised ML & Allosteric Chaperone Site Ranking
         # ----------------------------------------------------------------------
-        print("\n[Step 3/4] Running SVD/PCA, Supervised ML, and Markov Transient Chaperone Analysis...")
+        print("\n[Step 3/5] Running SVD/PCA, Supervised ML, and Markov Transient Chaperone Analysis...")
         step3_res = run_ml_allosteric_pipeline(
             pdb_path=str(pdb_file),
             ml_features_csv=str(ml_features_csv),
@@ -172,7 +182,7 @@ def run_master_pipeline(
             manifest["outputs"]["chaperone_rankings_csv"] = str(step3_res.get("chaperone_rankings_csv", ""))
 
     else:
-        print("\n[Step 2/4] No pathogenicity annotations provided -> Running Raw ddG Extreme Visualization...")
+        print("\n[Step 2/5] No pathogenicity annotations provided -> Running Raw ddG Extreme Visualization...")
         step2_res = run_ddg_visualization(
             pdb_path=str(pdb_file),
             ddg_csv_path=str(active_ddg_csv),
@@ -188,7 +198,7 @@ def run_master_pipeline(
         manifest["outputs"]["ddg_pymol_script"] = str(step2_res["paths"]["script_pml"])
 
         print(
-            "\n[Step 3/4] Skipped supervised ML classification because no pathogenicity labels were provided.\n"
+            "\n[Step 3/5] Skipped supervised ML classification because no pathogenicity labels were provided.\n"
             "           To run Step 3, pass --pathogenicity-file, --pathogenic-mutations, "
             "--pathogenic-residues, or --auto-label-top-k 5."
         )
@@ -197,7 +207,7 @@ def run_master_pipeline(
     # STEP 4: 2D AlloSigMA Small-Probe Map & Velocity-Verlet Coarse-Grained MD
     # --------------------------------------------------------------------------
     if skip_md:
-        print("\n[Step 4/4] Skipped AlloSigMA probing map & Velocity-Verlet MD (--skip-md enabled).")
+        print("\n[Step 4/5] Skipped AlloSigMA probing map & Velocity-Verlet MD (--skip-md enabled).")
     else:
         # Resolve probe site: explicit CLI override > #1 ML-ranked site > first chaperone site > 196
         if probe_site is not None:
@@ -220,7 +230,7 @@ def run_master_pipeline(
         )
 
         print(
-            f"\n[Step 4/4] Running 2D AlloSigMA Probing Map & Velocity-Verlet MD "
+            f"\n[Step 4/5] Running 2D AlloSigMA Probing Map & Velocity-Verlet MD "
             f"(Probe @ Res {active_probe_site} [{probe_origin}], {md_steps} steps)..."
         )
         step4_res = run_allosigma_probe_and_md(
@@ -238,6 +248,26 @@ def run_master_pipeline(
             "probe_origin": probe_origin,
             **{k: str(v) for k, v in step4_res.items()},
         }
+
+    # --------------------------------------------------------------------------
+    # STEP 5: Exhaustive cysteine-inclusive mutation x probe scan, dual-site
+    #         search across the disulfide, and ML-proposed binding architectures
+    # --------------------------------------------------------------------------
+    if skip_exhaustive:
+        print("\n[Step 5/5] Skipped exhaustive mutation x probe scan (--skip-exhaustive enabled).")
+    else:
+        print("\n[Step 5/5] Running exhaustive N x 19 (cysteine included) x all-site probe scan...")
+        step5_res = run_exhaustive_dual_site_ml(
+            pdb_path=str(pdb_file),
+            output_dir=str(dir_exh),
+            filename=f"{prefix_name}_exhaustive_ml",
+            chain_id=chain_id,
+            watch_sites=tuple(watch_sites),
+            n_architectures=n_architectures,
+            refine_top=refine_top,
+            full_dual=full_dual,
+        )
+        manifest["outputs"]["exhaustive_dual_site_ml"] = step5_res
 
     # Save master execution manifest
     manifest_path = root / f"{prefix_name}_master_run_{run_timestamp}.json"
@@ -359,6 +389,35 @@ def parse_cli_args():
         action="store_true",
         help="Skip Step 4 (2D AlloSigMA probing map & Velocity-Verlet MD simulation)",
     )
+
+    # Exhaustive Cysteine-Inclusive Scan & ML Architecture Arguments (Step 5)
+    parser.add_argument(
+        "--skip-exhaustive",
+        action="store_true",
+        help="Skip Step 5 (exhaustive N x 19 mutation x all-site probe scan & ML architectures)",
+    )
+    parser.add_argument(
+        "-w", "--watch-sites",
+        type=int, nargs="+",
+        default=[189, 195, 196, 197, 198, 199, 203],
+        help="Residues whose rigidity defines rescue in Step 5 "
+             "(default: mutation sites 189/203 plus the alpha2-alpha3 misfold loop)",
+    )
+    parser.add_argument(
+        "--architectures",
+        type=int, default=3,
+        help="Number of binding architectures to cluster out of the dual-site landscape (default: 3)",
+    )
+    parser.add_argument(
+        "--refine-top",
+        type=int, default=300,
+        help="Top dual-site pairs rescored against every mutant in Step 5 stage 2 (default: 300)",
+    )
+    parser.add_argument(
+        "--full-dual",
+        action="store_true",
+        help="Step 5: score every residue pair against every mutant (~10.6M evaluations, slow)",
+    )
     return parser.parse_args()
 
 
@@ -382,4 +441,9 @@ if __name__ == "__main__":
         probe_site=args.probe_site,
         md_steps=args.md_steps,
         skip_md=args.skip_md,
+        skip_exhaustive=args.skip_exhaustive,
+        watch_sites=tuple(args.watch_sites),
+        n_architectures=args.architectures,
+        refine_top=args.refine_top,
+        full_dual=args.full_dual,
     )

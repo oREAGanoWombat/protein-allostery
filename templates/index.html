@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Allosteric chaperone explorer</title>
+<link rel="stylesheet" href="/static/style.css">
+<!-- Vendored so the app works with no internet (see README_app.md to populate
+     static/vendor/). If the vendored copies are absent we fall back to a CDN, so
+     the app works either way; only the offline guarantee is lost. -->
+<script src="/static/vendor/3Dmol-min.js"></script>
+<script src="/static/vendor/plotly.min.js"></script>
+<script>
+(function () {
+  var need = [];
+  if (typeof $3Dmol === "undefined")
+    need.push("https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.1.0/3Dmol-min.js");
+  if (typeof Plotly === "undefined")
+    need.push("https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js");
+  need.forEach(function (src) {
+    document.write('<script src="' + src + '" crossorigin="anonymous"><\/script>');
+  });
+  if (need.length) window.__usedCDN = true;
+})();
+</script>
+</head>
+<body>
+
+<header>
+  <h1>Allosteric chaperone explorer</h1>
+  <p class="sub">Exhaustive point-mutation &times; probe scan, dual-site search across the
+     disulfide, and ML-clustered binding architectures. Runs locally.</p>
+</header>
+
+<main>
+
+<!-- ============================ SETUP ============================ -->
+<section id="setup" class="card">
+  <h2>1 &middot; Structure</h2>
+  <div id="drop" class="drop">
+    <input type="file" id="pdbfile" accept=".pdb,.ent,.txt" hidden>
+    <p class="drop-main">Drop a PDB file here</p>
+    <p class="drop-sub">or <button type="button" id="browse" class="link">browse</button>
+       &middot; <button type="button" id="demo" class="link">fetch 1QM2 from RCSB</button></p>
+    <p id="filename" class="filename"></p>
+  </div>
+
+  <div class="grid">
+    <label>Chain
+      <input type="text" id="chain" value="A" maxlength="2">
+    </label>
+    <label>Watch set <span class="hint">residues whose rigidity defines rescue</span>
+      <input type="text" id="watch" value="{{ default_watch }}">
+    </label>
+    <label>Architectures
+      <input type="number" id="architectures" value="3" min="2" max="6">
+    </label>
+    <label>Refine top <span class="hint">keep &ge;300</span>
+      <input type="number" id="refine" value="300" min="50" max="5356" step="50">
+    </label>
+    <label>Permutations <span class="hint">ML null; lower is faster</span>
+      <input type="number" id="perms" value="200" min="0" max="500" step="25">
+    </label>
+    <label class="check">
+      <input type="checkbox" id="fulldual">
+      <span>Full dual search <span class="hint">~10.6M evals, very slow</span></span>
+    </label>
+  </div>
+
+  <div class="runrow">
+    <button id="run" class="primary" disabled>Run the scan</button>
+    <span id="prev-wrap" class="hidden">or
+      <select id="prev-runs"><option value="">reopen a previous run…</option></select>
+    </span>
+  </div>
+  <p id="setup-msg" class="msg"></p>
+</section>
+
+<!-- ============================ PROGRESS ============================ -->
+<section id="progress" class="card hidden">
+  <h2>2 &middot; Running</h2>
+  <div class="bar"><div id="bar-fill"></div></div>
+  <div class="stageline">
+    <span id="stage-label">starting</span>
+    <span id="pct">0%</span>
+  </div>
+  <ul id="stages" class="stages">
+    <li data-stage="setup"><span class="dot"></span>Parse structure &amp; build network</li>
+    <li data-stage="ddg"><span class="dot"></span>Exhaustive &Delta;&Delta;G scan (cysteine included)</li>
+    <li data-stage="tensor"><span class="dot"></span>Mutation &times; probe tensor</li>
+    <li data-stage="dual"><span class="dot"></span>Dual-site search</li>
+    <li data-stage="ml"><span class="dot"></span>ML model &amp; architecture clustering</li>
+    <li data-stage="validate"><span class="dot"></span>Validation</li>
+  </ul>
+  <div id="livefacts" class="facts"></div>
+  <details open><summary>Log</summary><pre id="log"></pre></details>
+</section>
+
+<!-- ============================ RESULTS ============================ -->
+<section id="results" class="card hidden">
+  <h2>3 &middot; Results</h2>
+  <nav class="tabs">
+    <button class="tab active" data-tab="t-structure">Structure</button>
+    <button class="tab" data-tab="t-arch">Architectures</button>
+    <button class="tab" data-tab="t-heat">Landscape</button>
+    <button class="tab" data-tab="t-sites">Sites</button>
+    <button class="tab" data-tab="t-pairs">Pairs</button>
+    <button class="tab" data-tab="t-mut">Mutations</button>
+    <button class="tab" data-tab="t-valid">Validation</button>
+    <button class="tab" data-tab="t-files">Files</button>
+  </nav>
+
+  <!-- structure -->
+  <div id="t-structure" class="panel">
+    <div class="viewer-wrap">
+      <div id="viewer"></div>
+      <div class="viewer-controls">
+        <label>Colour by
+          <select id="colour-mode">
+            <option value="rescue">Rescue score</option>
+            <option value="sse">Secondary structure</option>
+            <option value="side">Side of disulfide</option>
+            <option value="plain">Plain</option>
+          </select>
+        </label>
+        <label>Highlight
+          <select id="arch-pick"><option value="">none</option></select>
+        </label>
+        <label class="check"><input type="checkbox" id="show-watch" checked>
+          <span>Watch set</span></label>
+        <label class="check"><input type="checkbox" id="show-ss" checked>
+          <span>Disulfide</span></label>
+        <label class="check"><input type="checkbox" id="spin"><span>Spin</span></label>
+        <button id="reset-view" class="link">Reset view</button>
+        <div id="legend" class="legend"></div>
+        <p class="hint" id="hover-info">Hover a residue for its rescue score.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- architectures -->
+  <div id="t-arch" class="panel hidden">
+    <p class="note" id="arch-verdict"></p>
+    <div id="arch-cards" class="cards"></div>
+    <div id="arch-profiles" class="plot"></div>
+  </div>
+
+  <!-- heatmap -->
+  <div id="t-heat" class="panel hidden">
+    <p class="note">Each row averages the 19 substitutions at that position. Blue =
+       the probe restores rigidity the mutation removed. Click a cell to send both
+       residues to the structure view.</p>
+    <div id="heatmap" class="plot tall"></div>
+  </div>
+
+  <!-- sites -->
+  <div id="t-sites" class="panel hidden">
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="distal-only">
+        <span>Distal only <span class="hint">excludes probes touching the watch set</span></span></label>
+      <input type="search" id="site-filter" placeholder="filter residue or element">
+    </div>
+    <div class="tablewrap"><table id="site-table"></table></div>
+  </div>
+
+  <!-- pairs -->
+  <div id="t-pairs" class="panel hidden">
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="cross-only">
+        <span>Crossing the disulfide only</span></label>
+      <input type="search" id="pair-filter" placeholder="filter residue">
+    </div>
+    <div class="tablewrap"><table id="pair-table"></table></div>
+  </div>
+
+  <!-- mutations -->
+  <div id="t-mut" class="panel hidden">
+    <p class="note warn"><strong>Read this before quoting a number.</strong>
+       These &Delta;&Delta;G values are a structural descriptor, not a calibrated free
+       energy. Benchmarked against the 43 published Eris values they correlate weakly
+       (see the Validation tab). Rank them; do not quote them as kcal/mol.</p>
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="hgmd-only"><span>HGMD variants only</span></label>
+      <label class="check"><input type="checkbox" id="cys-only"><span>Cysteine-related only</span></label>
+      <input type="search" id="mut-filter" placeholder="filter e.g. V189 or C214">
+    </div>
+    <div class="tablewrap"><table id="mut-table"></table></div>
+  </div>
+
+  <!-- validation -->
+  <div id="t-valid" class="panel hidden">
+    <div id="valid-cards" class="cards"></div>
+    <div class="two-col">
+      <div id="t4-plot" class="plot"></div>
+      <div id="imp-plot" class="plot"></div>
+    </div>
+  </div>
+
+  <!-- files -->
+  <div id="t-files" class="panel hidden">
+    <p class="note">Everything the command line writes. The page is only a reader —
+       if a table here and a CSV disagree, the CSV is right.</p>
+    <ul id="filelist" class="files"></ul>
+  </div>
+</section>
+
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

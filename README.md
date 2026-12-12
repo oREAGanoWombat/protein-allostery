@@ -134,8 +134,11 @@ templates/index.html           its page
 static/app.js, static/style.css
 static/vendor/                 3Dmol.js + Plotly (optional; CDN fallback)
 
+data/                          Eris reference data (see §11)
 structures/                    input PDB files
 results/                       all output (git-ignored)
+demo_build/                    builds a static, hostable copy of the app
+                               (see README_app.md)
 
 README.md                      this file
 README_app.md                  the web app in detail
@@ -337,8 +340,8 @@ Full account with numbers in **`RESULTS_step5.md`**. In brief:
 
 ## 8 · Validation and known limitations
 
-Four independent checks run automatically and print on every step-5 run. Two
-pass, two do not. Both failures are reported here deliberately.
+Five independent checks run automatically and print on every step-5 run. Two
+pass, three do not. All three failures are reported here deliberately.
 
 ### What was checked
 
@@ -346,24 +349,36 @@ pass, two do not. Both failures are reported here deliberately.
 |---|---|
 | vs published AlloSigMA Δg (63 values) | ρ = 0.34 overall; **ρ = 0.44** on the constraining subset; both methods rank 197 and 195 first and second |
 | ML cross-validated R² | **0.669**, permutation p = 0.005 — real skill |
-| vs real Eris ΔΔG (43 published values) | **ρ ≈ 0.08–0.34 — effectively no agreement** |
-| HGMD pathogenic enrichment | **p = 0.83 — no enrichment** |
+| vs real Eris ΔΔG (**1,818** values, full exhaustive run) | **ρ = 0.134** (p = 9 × 10⁻⁹) — real, and far too weak to substitute |
+| HGMD pathogenic enrichment, surrogate ΔΔG | **p = 0.83 — no enrichment** |
+| HGMD pathogenic enrichment, real Eris ΔΔG | **p = 0.36 — no enrichment** |
 
 ### ⚠ The ΔΔG surrogate is not a calibrated free energy
 
 This is the most important caveat in the project. `exhaustive_ddg_scan.py`
 replaces the Eris webserver with a local physics-based estimator. Benchmarked
-against the 43 real Eris values in the earlier study's Supplementary Table 2,
-**it does not reproduce them** (Spearman ρ = 0.105 against Eris Trial 4,
-p = 0.50). Two causes, both diagnosed:
+against the **full exhaustive Eris output for 1QM2** (`data/1QM2_eris_exhaustive.csv`,
+1,818 usable values), **it does not reproduce it**: Spearman ρ = 0.134. That is
+a real relationship — p = 9 × 10⁻⁹ at this sample size — and worth about 2 % of
+the rank variance, which is nowhere near enough to stand in for the webserver.
+
+> Earlier versions of this README benchmarked against the 43 values in the
+> earlier study's Supplementary Table 2 and reported ρ ≈ 0.08, i.e. no
+> detectable agreement. With 43 values that test had no power. The full
+> dataset does not overturn the conclusion, but it does sharpen it from
+> "no agreement" to "a weak, real, unusable agreement".
+
+Two causes, both diagnosed:
 
 1. **Asymmetric relaxation.** The mutant side chain is BFGS-relaxed but the wild
    type is scored where the crystal structure puts it, so every substitution is
    credited with relieving clashes the wild type was never allowed to relax out
    of. This made 74 % of all mutations look stabilising, with values reaching
    −807 kcal/mol. Step 5 fixes this (`relax_wt=True`, now the default), which
-   restores a physical distribution — 48 % destabilising, range [−21, +27] — but
-   does **not** rescue the correlation with Eris.
+   restores a physical distribution — 48 % destabilising, range [−21, +27] — and,
+   measured against the full Eris set, does move the correlation: ρ = 0.002
+   (p = 0.93, no relationship at all) before the fix, ρ = 0.102 (p = 3 × 10⁻⁵)
+   after. A real improvement to a predictor that remains unusable.
 2. **Unbounded Lennard-Jones between residue centroids.** σ is the sum of two
    effective side-chain radii (~5.8 Å) while centroid separations are routinely
    4–5 Å, so the r⁻¹² wall fires spuriously.
@@ -440,11 +455,17 @@ python exhaustive_dual_site_ml.py -i structures/1AKE.pdb -c A \
 - **Only the first disulfide is used for the subdomain partition.** Lysozyme has
   four; `assign_subdomains` takes `disulfides[0]`. The `cross_disulfide` labels
   then describe one bridge, not the set.
-- **Both external validations are PrP-specific.** `ERIS_TABLE2`,
-  `TABLE4`, and `HGMD_PATHOGENIC_MUTATIONS` are literal transcriptions from the
-  earlier study. On any other protein the Table 4 correlation, the Eris benchmark
-  and the HGMD test are comparing against the wrong reference and should be
-  ignored. They are not silently disabled.
+- **All external validations are PrP-specific.** `data/1QM2_eris_exhaustive.csv`,
+  `TABLE4`, `ERIS_TABLE2` and `HGMD_PATHOGENIC_MUTATIONS` all describe human PrP.
+  On any other protein the Table 4 correlation, the Eris benchmark and the HGMD
+  test are comparing against the wrong reference and should be ignored. They are
+  not silently disabled.
+- **Eris scored no cysteine.** The exhaustive dataset omits residues 179 and 214
+  entirely and contains no substitution *to* cysteine, so 158 of the 1,976 scan
+  mutations — including all 38 that break the C179–C214 bridge — have no external
+  reference at all. The cysteine-inclusive result, which is the novel part of
+  this work, rests on the Pace (1988) loop-entropy term and the network model,
+  and on nothing else.
 
 ### Tested
 
@@ -505,6 +526,25 @@ University, 2024), which used the Eris, ProteinLens and AlloSigMA webservers
 interactively. The published ΔΔG values (Supplementary Table 2) and AlloSigMA Δg
 values (Table 4) from that report are transcribed into
 `exhaustive_dual_site_ml.py` and used here as independent benchmarks.
+
+**The Eris reference data.** `data/1QM2_eris_exhaustive.csv` is the full
+per-mutation Eris output for 1QM2 from that earlier work — 1,839 rows, of which
+1,818 are used. It supersedes the 43-value Supplementary Table 2 as the
+benchmark. Three cleaning steps are applied in `load_eris_exhaustive()` and each
+is documented there: three wild-type → wild-type rows are dropped (F141F, F175F
+and F198F return +1.47, +5.34 and +5.88 kcal/mol where 0.00 is required by
+definition, which sets the method's noise floor); residue Y226 is dropped
+because its 18 values duplicate Y225's byte for byte; and 113 values sitting at
+exactly +11.00 are flagged as censored at the tool's ceiling rather than treated
+as measurements. Correlations are reported with and without the censored values.
+
+> **Unresolved.** On the 43 mutations they share, Supplementary Table 2 and this
+> exhaustive run agree only at ρ = 0.767, with a mean absolute difference of
+> 1.65 kcal/mol, no exact matches, and seven sign flips — including E219K, one
+> of the two protective variants. The likeliest explanation is that the table
+> reports an average over four Eris trials while this file is a single run, but
+> that is a hypothesis, not a finding. Nothing in this pipeline depends on either
+> set of values; it is flagged here because it bears on the earlier report.
 
 **What is new in this submission.** Steps 1–4 reimplement the webserver
 workflows locally so the whole pipeline runs offline and reproducibly. Step 5,

@@ -944,27 +944,153 @@ def validate_against_table4(residues, Wg, gnm, stiffen=3.5):
             "site_level_p": float(site_rho.pvalue)}, detail
 
 
-def validate_against_eris(ddg_df):
+ERIS_EXHAUSTIVE_CSV = Path(__file__).resolve().parent / "data" / "1QM2_eris_exhaustive.csv"
+
+# Eris reports a hard ceiling at +11 kcal/mol; those rows are right-censored,
+# not measurements, so they are flagged rather than trusted as values.
+ERIS_CEILING = 11.0
+
+
+def load_eris_exhaustive(path=None):
+    """
+    Full per-mutation Eris output for 1QM2 (1,839 rows as delivered), which
+    supersedes the 43-value Supplementary Table 2 as the reference set.
+
+    Returns a DataFrame with mutID / eris / censored, or None if the file is
+    absent. Three cleaning steps, each of which the audit found necessary:
+      - drop wild-type -> wild-type rows (F141F, F175F, F198F); a no-op
+        substitution must be 0.0 and these are not, so they measure the
+        method's noise floor rather than an effect
+      - drop any residue whose full substitution block duplicates another
+        residue's byte for byte (Y226 duplicates Y225)
+      - flag values at the +11 ceiling as censored
+    """
+    path = Path(path) if path else ERIS_EXHAUSTIVE_CSV
+    if not path.exists():
+        return None
+    raw = pd.read_csv(path)
+    raw.columns = [c.strip() for c in raw.columns]
+    df = raw.rename(columns={"PrPresidue": "res_seq", "wild-type": "wt",
+                             "mutation": "mut", "ddG": "eris"})
+    df = df[["res_seq", "wt", "mut", "eris"]].copy()
+    df["mutID"] = df["wt"] + df["res_seq"].astype(str) + df["mut"]
+
+    n_raw = len(df)
+    df = df[df["wt"] != df["mut"]].copy()
+    n_self = n_raw - len(df)
+
+    blocks, dropped = {}, []
+    for res, g in df.groupby("res_seq"):
+        key = tuple(sorted(zip(g["mut"], g["eris"])))
+        if key in blocks:
+            dropped.append(int(res))
+        else:
+            blocks[key] = int(res)
+    if dropped:
+        df = df[~df["res_seq"].isin(dropped)].copy()
+
+    df["censored"] = df["eris"] >= ERIS_CEILING
+    df.attrs["n_raw"] = n_raw
+    df.attrs["n_self_dropped"] = int(n_self)
+    df.attrs["duplicate_residues_dropped"] = dropped
+    return df
+
+
+def validate_against_eris(ddg_df, eris_path=None):
     """
     Can the local surrogate stand in for the Eris webserver it replaces?
-    Correlates against the 43 published values in Supplementary Table 2.
-    This check exists because the answer is 'not really' - keep it visible.
+
+    Reference set is the FULL exhaustive Eris output when available, and only
+    then the 43-value Supplementary Table 2 as a fallback. The full set changes
+    what the check can say: with n ~ 1,800 instead of 43 a weak correlation
+    becomes measurable, and it is measurably weak. Keep that visible.
+
+    Eris covers no cysteine at all (positions 179 and 214 are absent and no
+    substitution to cysteine was run), so the cysteine-inclusive part of this
+    scan has no external reference. Reported as a gap, not passed over.
     """
-    sub = ddg_df[ddg_df["mutID"].isin(ERIS_TABLE2)].copy()
-    if len(sub) < 5:
-        return {"note": "too few overlapping mutations"}
-    sub["eris_T4"] = sub["mutID"].map(lambda m: ERIS_TABLE2[m][0])
-    sub["eris_avg"] = sub["mutID"].map(lambda m: ERIS_TABLE2[m][1])
-    r4 = spearmanr(sub["eris_T4"], sub["ddG_total"])
-    ra = spearmanr(sub["eris_avg"], sub["ddG_total"])
-    return {"n_overlapping": int(len(sub)),
-            "spearman_vs_eris_trial4": round(float(r4.statistic), 3),
-            "p_trial4": round(float(r4.pvalue), 4),
-            "spearman_vs_eris_average": round(float(ra.statistic), 3),
-            "p_average": round(float(ra.pvalue), 4),
-            "pct_destabilising_surrogate": round(100.0 * float((sub["ddG_total"] > 0).mean()), 1),
-            "pct_destabilising_eris": round(100.0 * float((sub["eris_avg"] > 0).mean()), 1),
-            "verdict": "surrogate is a structural descriptor, NOT a calibrated ddG"}
+    eris = load_eris_exhaustive(eris_path)
+    if eris is None:
+        sub = ddg_df[ddg_df["mutID"].isin(ERIS_TABLE2)].copy()
+        if len(sub) < 5:
+            return {"note": "no exhaustive Eris file and too few Table 2 overlaps"}
+        sub["eris_T4"] = sub["mutID"].map(lambda m: ERIS_TABLE2[m][0])
+        sub["eris_avg"] = sub["mutID"].map(lambda m: ERIS_TABLE2[m][1])
+        r4 = spearmanr(sub["eris_T4"], sub["ddG_total"])
+        ra = spearmanr(sub["eris_avg"], sub["ddG_total"])
+        return {"reference": "Supplementary Table 2 (43 values, fallback)",
+                "n_overlapping": int(len(sub)),
+                "spearman_vs_eris_trial4": round(float(r4.statistic), 3),
+                "p_trial4": round(float(r4.pvalue), 4),
+                "spearman_vs_eris_average": round(float(ra.statistic), 3),
+                "p_average": round(float(ra.pvalue), 4),
+                "pct_destabilising_surrogate": round(100.0 * float((sub["ddG_total"] > 0).mean()), 1),
+                "pct_destabilising_eris": round(100.0 * float((sub["eris_avg"] > 0).mean()), 1),
+                "verdict": "surrogate is a structural descriptor, NOT a calibrated ddG"}
+
+    m = ddg_df.merge(eris[["mutID", "eris", "censored"]], on="mutID", how="inner")
+    if len(m) < 5:
+        return {"note": "exhaustive Eris file shares too few mutations with the scan"}
+    unc = m[~m["censored"]]
+    r_all = spearmanr(m["eris"], m["ddG_total"])
+    r_unc = spearmanr(unc["eris"], unc["ddG_total"])
+
+    missing = ddg_df[~ddg_df["mutID"].isin(eris["mutID"])]
+    out = {"reference": f"exhaustive Eris output ({len(eris)} usable of "
+                        f"{eris.attrs.get('n_raw', len(eris))} rows)",
+           "n_overlapping": int(len(m)),
+           "n_censored_at_ceiling": int(m["censored"].sum()),
+           "spearman_vs_eris": round(float(r_all.statistic), 3),
+           "p_vs_eris": float(f"{r_all.pvalue:.3g}"),
+           "spearman_uncensored": round(float(r_unc.statistic), 3),
+           "p_uncensored": float(f"{r_unc.pvalue:.3g}"),
+           "pct_destabilising_surrogate": round(100.0 * float((m["ddG_total"] > 0).mean()), 1),
+           "pct_destabilising_eris": round(100.0 * float((m["eris"] > 0).mean()), 1),
+           "n_scan_mutations_without_eris": int(len(missing)),
+           "n_without_eris_introducing_cys": int(missing["introduces_cys"].sum())
+                if "introduces_cys" in missing else None,
+           "n_without_eris_breaking_disulfide": int(missing["breaks_disulfide"].sum())
+                if "breaks_disulfide" in missing else None,
+           "verdict": "surrogate tracks Eris weakly but significantly; it is a "
+                      "structural descriptor, NOT a calibrated ddG"}
+
+    # Does the paper's Table 2 agree with the exhaustive run on the same rows?
+    t2 = eris[eris["mutID"].isin(ERIS_TABLE2)].copy()
+    if len(t2) > 3:
+        t2["table2_avg"] = t2["mutID"].map(lambda x: ERIS_TABLE2[x][1])
+        rt = spearmanr(t2["table2_avg"], t2["eris"])
+        out["table2_vs_exhaustive_rho"] = round(float(rt.statistic), 3)
+        out["table2_vs_exhaustive_mean_abs_diff"] = round(
+            float((t2["table2_avg"] - t2["eris"]).abs().mean()), 3)
+        out["table2_n_compared"] = int(len(t2))
+    return out
+
+
+def validate_pathogenic_enrichment_eris(eris_path=None):
+    """
+    The same pathogenicity question asked of the real Eris values rather than
+    the surrogate, which the full exhaustive set makes possible for the first
+    time. If the surrogate's null result were only surrogate noise, this is
+    where that would show.
+    """
+    eris = load_eris_exhaustive(eris_path)
+    if eris is None:
+        return {"note": "no exhaustive Eris file"}
+    path = eris.loc[eris["mutID"].isin(HGMD_PATHOGENIC_MUTATIONS), "eris"]
+    rest = eris.loc[~eris["mutID"].isin(HGMD_PATHOGENIC_MUTATIONS +
+                                        PROTECTIVE_MUTATIONS), "eris"]
+    if len(path) < 5 or len(rest) < 5:
+        return {"note": "too few variants for a test"}
+    u = mannwhitneyu(path, rest, alternative="two-sided")
+    prot = eris.loc[eris["mutID"].isin(PROTECTIVE_MUTATIONS), ["mutID", "eris"]]
+    return {"n_pathogenic_variants": int(len(path)),
+            "n_other_substitutions": int(len(rest)),
+            "median_eris_pathogenic": round(float(path.median()), 3),
+            "median_eris_other": round(float(rest.median()), 3),
+            "mannwhitney_U": float(u.statistic),
+            "p_two_sided": round(float(u.pvalue), 4),
+            "rank_biserial": round(float(2 * u.statistic / (len(path) * len(rest)) - 1), 3),
+            "protective_variants": dict(zip(prot["mutID"], prot["eris"].round(2)))}
 
 
 def validate_pathogenic_enrichment(ddg_df):
@@ -1239,9 +1365,24 @@ def run_exhaustive_dual_site_ml(
     else:
         print(f"      vs AlloSigMA Table 4: {t4['note']}")
     eris_chk = validate_against_eris(ddg_df)
-    print(f"      vs real Eris values (Supp. Table 2): Spearman "
-          f"{eris_chk.get('spearman_vs_eris_average', float('nan'))} against the trial average "
-          f"-> {eris_chk.get('verdict', '')}")
+    print(f"      vs real Eris values [{eris_chk.get('reference', 'n/a')}]: Spearman "
+          f"{eris_chk.get('spearman_vs_eris', eris_chk.get('spearman_vs_eris_average'))} "
+          f"on n = {eris_chk.get('n_overlapping')} "
+          f"(p = {eris_chk.get('p_vs_eris', eris_chk.get('p_average'))})")
+    if eris_chk.get("n_scan_mutations_without_eris"):
+        print(f"        no Eris reference for {eris_chk['n_scan_mutations_without_eris']} scan "
+              f"mutations, incl. {eris_chk.get('n_without_eris_introducing_cys')} introducing "
+              f"cysteine and {eris_chk.get('n_without_eris_breaking_disulfide')} breaking the bridge")
+    if "table2_vs_exhaustive_rho" in eris_chk:
+        print(f"        paper Table 2 vs exhaustive run on the same "
+              f"{eris_chk['table2_n_compared']} mutations: rho "
+              f"{eris_chk['table2_vs_exhaustive_rho']}, mean |diff| "
+              f"{eris_chk['table2_vs_exhaustive_mean_abs_diff']} kcal/mol")
+    eris_path_enr = validate_pathogenic_enrichment_eris()
+    if "p_two_sided" in eris_path_enr:
+        print(f"      HGMD pathogenic, real Eris values: median "
+              f"{eris_path_enr['median_eris_pathogenic']} vs "
+              f"{eris_path_enr['median_eris_other']}, p = {eris_path_enr['p_two_sided']}")
     path_enr = validate_pathogenic_enrichment(ddg_df)
     print(f"      HGMD pathogenic variants: median ddG {path_enr.get('median_ddG_pathogenic')} "
           f"vs {path_enr.get('median_ddG_other')} for other substitutions, "
@@ -1275,7 +1416,9 @@ def run_exhaustive_dual_site_ml(
         "best_pair_crosses_disulfide": bool(best["cross_disulfide"]),
         "ml": {k: v for k, v in ml.items() if k not in ("predictions", "importances")},
         "validation_table4": t4, "validation_pathogenic": path_enr,
-        "validation_vs_eris": eris_chk, "disulfide_hypothesis_test": ss_test,
+        "validation_vs_eris": eris_chk,
+        "validation_pathogenic_eris": eris_path_enr,
+        "disulfide_hypothesis_test": ss_test,
         "distal_site_detail": distal_df.head(10)[["label", "sse", "covalent_side",
                                                   "mean_rescue_kcal"]].to_dict("records"),
         "architectures": arch_df.to_dict("records"),
